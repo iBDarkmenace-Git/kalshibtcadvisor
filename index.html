@@ -1,0 +1,99 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Above or below</title>
+<style>
+:root{--bg:#f3f5f9;--ink:#14213d;--mute:#5d6980;--line:#c9d0de;--up:#087f6b;--down:#b8325a;--btc:#d98200;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#101a30;--ink:#eef1f8;--mute:#9aa6c0;--line:#2d3a58;--up:#3fd0b0;--down:#ff7597;--btc:#ffb02e}}
+body{font:16px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink);max-width:720px;margin:auto;padding:20px}
+h1{font-size:2.6rem;margin:0;font-variant-numeric:tabular-nums}h2{font-size:1.1rem;margin-top:28px}
+input,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:9px}
+form{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:16px 0}label{display:grid;font-size:.85rem;color:var(--mute)}
+input{width:9em}button{cursor:pointer;border-color:var(--ink)}#chart{height:320px;margin-top:12px}
+#call{font-size:2rem;font-weight:700}#bar{height:14px;background:var(--down);border-radius:7px;overflow:hidden}#fill{height:100%;background:var(--up);width:50%}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.9rem}td,th{text-align:left;padding:6px;border-bottom:1px solid var(--line)}p{color:var(--mute)}
+</style></head><body>
+<div>Bitcoin now (BTC-USD)</div><h1 id="price">…</h1>
+<div id="chart" role="img" aria-label="Live 1-minute price chart with target line"></div><p id="live">Loading chart…</p>
+<label style="display:block"><input type="checkbox" id="sync" checked style="width:auto"> Sync with Kalshi 15-minute BTC market</label><p id="kal">Connecting to Kalshi…</p>
+<form id="f"><label>Target price (USD)<input id="target" type="number" step="any" min="1" required></label>
+<label>Window<select id="win"><option value="15m">15 minutes<option value="1h">1 hour<option value="4h">4 hours<option value="1d">1 day<option value="3d">3 days<option value="7d">7 days</select></label>
+<label>Minimum confidence %<input id="min" type="number" min="50" max="99" value="65"></label>
+<button>Predict</button></form>
+<p id="msg">Enter a target to get a prediction. The first one downloads history and can take a minute.</p>
+<div id="out" hidden><div id="call"></div><div id="bar"><div id="fill"></div></div><p id="odds"></p>
+<h2>What's moving the estimate</h2><ul id="why"></ul><p id="ctx"></p>
+<h2>How it did on similar past windows</h2><p id="perf"></p>
+<button id="save">Save scenario</button></div>
+<h2>Last 10 Kalshi windows</h2><p id="tally"></p><div class="wrap"><table id="log"></table></div>
+<h2>Saved scenarios (paper record)</h2><div class="wrap"><table id="list"></table></div><p id="score"></p><button id="csv">Export CSV</button>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const $=id=>document.getElementById(id), usd=v=>'$'+v.toLocaleString(undefined,{maximumFractionDigits:2}), pct=v=>v==null?'n/a':(v*100).toFixed(1)+'%';
+let last=null, busy=false, query=null, alerted=false, saved=[];
+try{saved=JSON.parse(localStorage.getItem('btc')||'[]')}catch(e){}
+const store=()=>localStorage.setItem('btc',JSON.stringify(saved));
+async function get(u){const r=await fetch(u),j=await r.json();if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:'Check the target price.');return j}
+let shift=0, ticker=null;
+async function sync(){if(!$('sync').checked)return;try{const k=await get('/api/kalshi');if(!$('sync').checked)return;
+if(k.ticker!==ticker||k.shift!==shift){if(k.shift!==shift)lastBar=0;ticker=k.ticker;shift=k.shift;mid=null;alerted=false;$('target').value=k.target;$('win').value='15m';
+query={target:k.target,window:'15m',ends_at:k.ends_at,shift:k.shift,average:40,ticker:k.ticker};drawTarget();run()}
+mid=k.yes_bid&&k.yes_ask?(k.yes_bid+k.yes_ask)/2:null;
+$('kal').textContent=`Kalshi target ${usd(k.target)}, closes ${new Date(k.ends_at*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}. Kalshi's Up price: ${Math.round(k.yes_bid*100)}–${Math.round(k.yes_ask*100)}¢ (roughly the market's chance). Prices here are estimated from Coinbase.`}
+catch(e){$('kal').textContent='Kalshi sync paused: '+e.message}}
+function unsync(){$('sync').checked=false;ticker=null;shift=0;lastBar=0;$('kal').textContent='Kalshi sync is off.'}
+$('sync').onchange=()=>{if($('sync').checked){sync()}else{unsync();query=null;$('out').hidden=true}};
+let log=[], mid=null;
+try{log=JSON.parse(localStorage.getItem('btclog')||'[]')}catch(e){}
+function record(d,q){const left=d.ends_at-Date.now()/1000;
+if(!q.ticker||left>600||left<420||log.some(r=>r.ticker===q.ticker))return;
+log.unshift({ticker:q.ticker,ends_at:d.ends_at,target:d.target,call:d.call,p:d.p_above,mid,result:null});log=log.slice(0,10);showLog()}
+function showLog(){localStorage.setItem('btclog',JSON.stringify(log));
+const mark=r=>!r.call?'–':!r.result?'Waiting':(r.result==='yes')===(r.call==='UP')?'✓ Correct':'✗ Incorrect';
+$('log').innerHTML='<tr><th>Window ended<th>Target<th>Prediction<th>Kalshi price said<th>Actual<th>Result'+log.map(r=>`<tr><td>${new Date(r.ends_at*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}<td>${usd(r.target)}<td>${r.call?r.call+' ('+pct(r.call==='UP'?r.p:1-r.p)+')':'No prediction'}<td>${r.mid==null?'n/a':r.mid>.5?'UP':r.mid<.5?'DOWN':'Even'}<td>${!r.result?'–':r.result==='yes'?'UP':'DOWN'}<td>${mark(r)}`).join('');
+const done=log.filter(r=>r.result), mine=done.filter(r=>r.call), right=mine.filter(r=>(r.result==='yes')===(r.call==='UP')).length;
+const k=mine.filter(r=>r.mid!=null&&r.mid!==.5), kr=k.filter(r=>(r.result==='yes')===(r.mid>.5)).length;
+$('tally').textContent=(mine.length?`App: ${right} of ${mine.length} correct. Kalshi's price on those same windows: ${kr} of ${k.length}. `:'No graded predictions yet. ')+`Skipped (no prediction): ${done.length-mine.length}. Calls are recorded 5 to 8 minutes into each window.`}
+async function gradeLog(){for(const r of log.filter(r=>!r.result&&r.ends_at<Date.now()/1000)){try{const k=await get('/api/kalshi_result?ticker='+r.ticker);if(k.result)r.result=k.result}catch(e){}}showLog()}
+async function tick(){try{const p=(await get('/api/price')).price;$('price').textContent=usd(p+shift);if(!$('target').value&&document.activeElement!==$('target'))$('target').value=Math.round(p);drawTarget()}catch(e){$('price').textContent='Offline'}}
+let series=null, line=null, lastBar=0;
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+if(window.LightweightCharts){const c=LightweightCharts.createChart($('chart'),{autoSize:true,layout:{background:{color:'transparent'},textColor:css('--mute')},grid:{vertLines:{visible:false},horzLines:{color:css('--line')}},timeScale:{timeVisible:true,secondsVisible:false}});
+series=c.addCandlestickSeries({upColor:css('--up'),downColor:css('--down'),wickUpColor:css('--up'),wickDownColor:css('--down'),borderVisible:false})}
+function drawTarget(){if(!series)return;const t=+$('target').value;if(line){series.removePriceLine(line);line=null}if(!t)return;
+const call=last&&last.target===t?(!last.call?'':last.call==='UP'?' ▲ UP':' ▼ DOWN'):'';line=series.createPriceLine({price:t,color:css('--btc'),lineWidth:2,lineStyle:2,title:'Target'+call})}
+let cur=null, lastTick=0;
+function paint(){if(!cur||!series||!lastBar)return;const t=cur.time-new Date().getTimezoneOffset()*60;if(t<lastBar)return;
+series.update({time:t,open:cur.open+shift,high:cur.high+shift,low:cur.low+shift,close:cur.close+shift});lastBar=t}
+function stream(){const ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');
+ws.onopen=()=>ws.send(JSON.stringify({type:'subscribe',product_ids:['BTC-USD'],channels:['ticker']}));
+ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.type!=='ticker'||!m.time)return;const p=+m.price, t=Math.floor(Date.parse(m.time)/60000)*60;
+if(!cur||t>cur.time)cur={time:t,open:p,high:p,low:p,close:p};else if(t===cur.time){cur.high=Math.max(cur.high,p);cur.low=Math.min(cur.low,p);cur.close=p}else return;
+lastTick=Date.now();$('price').textContent=usd(p+shift);paint()};
+ws.onclose=()=>setTimeout(stream,3000)}
+async function chart(){if(!series){$('live').textContent='Chart library did not load. Check your connection and reload.';return}
+try{const off=new Date().getTimezoneOffset()*60, rows=(await get('/api/live')).map(r=>({...r,time:r.time-off,open:r.open+shift,high:r.high+shift,low:r.low+shift,close:r.close+shift}));
+if(!lastBar){series.setData(rows);drawTarget()}else rows.filter(r=>r.time>=lastBar).forEach(r=>series.update(r));
+lastBar=rows[rows.length-1].time;
+const row=cur&&rows.find(r=>r.time===cur.time-off);if(row){cur.open=row.open-shift;cur.high=Math.max(cur.high,row.high-shift);cur.low=Math.min(cur.low,row.low-shift)}paint();$('live').textContent=Date.now()-lastTick<10000?'● Live: moves with every Coinbase trade':'Refreshing every 3 seconds (live feed reconnecting)'}
+catch(e){$('live').textContent='Chart paused: '+e.message}setTimeout(chart,3000)}
+$('target').oninput=drawTarget;
+function waiting(){if(!query||!query.ticker)return false;
+const w=Math.ceil(query.ends_at-600-Date.now()/1000);if(w<=0)return false;
+$('out').hidden=true;$('msg').textContent=`Watching this window. Prediction in ${Math.floor(w/60)}:${String(w%60).padStart(2,'0')}.`;return true}
+async function run(){if(!query||query.done||waiting()||busy)return;busy=true;const q=query;try{const d=await get('/api/predict?'+new URLSearchParams(q));if(q!==query){busy=false;return run()}q.ends_at=d.ends_at;last={...d,window:q.window,ticker:q.ticker};show(d);record(d,q);if(q.ticker)q.done=true;const left=Math.max(0,Math.round(d.ends_at-Date.now()/1000));$('msg').textContent=`Window locked. Ends ${new Date(d.ends_at*1000).toLocaleString()} (${Math.floor(left/60)} min ${left%60} s left).`;if(q.ticker)$('msg').textContent=`Prediction made at ${new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})} and locked until the next window.`}catch(e){$('msg').textContent=e.message;if(!e.message.startsWith('This window'))$('out').hidden=true}busy=false}
+function show(d){$('out').hidden=false;const sure=d.confidence*100>=+$('min').value, col=d.call==='UP'?'var(--up)':'var(--down)';
+$('bar').hidden=$('odds').hidden=$('why').hidden=$('save').disabled=!d.call;
+$('call').textContent=!d.call?'No prediction: the three don’t agree':(d.call==='UP'?'▲ UP: above ':'▼ DOWN: below ')+usd(d.target)+(sure?'':' (low confidence)');$('call').style.color=d.call?col:'var(--mute)';
+$('fill').style.width=pct(d.p_above);$('odds').textContent=`All three agree. Estimated ${pct(d.p_above)} chance above. Checks: `+Object.entries(d.votes).map(([n,v])=>`${n}: ${pct(v)}`).join(', ')+' (chance above).';
+drawTarget();
+$('why').innerHTML=d.drivers.map(k=>`<li>${k.name} leans ${k.push>0?'up':'down'} (${Math.abs(k.push).toFixed(2)})`).join('');
+$('ctx').textContent=`Target is ${pct(d.distance)} from the current price. A typical move for this window is about ${pct(d.typical_move)}. Volatility is ${d.regime}.`;
+const b=d.backtest;$('perf').textContent=`Correct ${pct(b.accuracy)} of the time on unseen data, against ${pct(b.naive)} for always guessing the usual outcome. In similar volatility: ${pct(b.regime_accuracy)}. About ${b.independent_windows} non-overlapping windows; Brier score ${b.brier.toFixed(3)} (lower is better). Those figures are for the indicator model alone. All three agreed on ${pct(b.agree_rate)} of past windows${b.agree_accuracy==null?'.':` and were right ${pct(b.agree_accuracy)} of those times, against ${pct(b.agree_naive)} for the usual outcome.`}`;
+if(d.call&&sure&&!alerted&&window.Notification&&Notification.permission==='granted'){new Notification(`${d.call}: ${pct(d.confidence)} confidence`);alerted=true}}
+function table(){$('list').innerHTML='<tr><th>Ends<th>Target<th>Call<th>Chance above<th>Result<th>'+saved.map((s,i)=>`<tr><td>${new Date(s.ends_at*1000).toLocaleString()}<td>${usd(s.target)}<td>${s.call} (${s.window})<td>${pct(s.p_above)}<td>${s.final==null?'Open':(s.right?'Right at ':'Wrong at ')+usd(s.final)}<td><button onclick="saved.splice(${i},1);store();table()">Delete</button>`).join('');
+const done=saved.filter(s=>s.final!=null);$('score').textContent=done.length?`${done.filter(s=>s.right).length} of ${done.length} settled calls were right.`:'No settled calls yet.'}
+async function settle(){for(const s of saved.filter(s=>s.final==null&&s.ends_at<Date.now()/1000)){try{if(s.ticker){const r=await get('/api/kalshi_result?ticker='+s.ticker);if(r.result){s.final=r.value;s.right=(r.result==='yes')===(s.call==='UP')}}else{const p=(await get('/api/settle?ts='+s.ends_at)).price;if(p!=null){s.final=p;s.right=(p>s.target)===(s.call==='UP')}}}catch(e){}}store();table()}
+$('f').onsubmit=e=>{e.preventDefault();unsync();query={target:$('target').value,window:$('win').value};alerted=false;if(window.Notification&&Notification.permission==='default')Notification.requestPermission();$('msg').textContent='Working…';run()};
+$('save').onclick=()=>{const {ends_at,target,call,p_above,window:w,price,ticker:tk}=last;saved.unshift({ticker:tk,ends_at,target,call,p_above,window:w,price});store();table()};
+$('csv').onclick=()=>{const k=['ends_at','window','price','target','call','p_above','final','right'];const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([[k.join(),...saved.map(s=>k.map(n=>s[n]??'').join())].join('\n')],{type:'text/csv'}));a.download='predictions.csv';a.click()};
+tick();stream();sync();setInterval(sync,3000);chart();table();settle();setInterval(tick,5000);setInterval(run,5000);setInterval(waiting,1000);setInterval(settle,60000);gradeLog();setInterval(gradeLog,30000);
+</script></body></html>
