@@ -1,9 +1,4 @@
 # BTC above/below predictor
-cd ~/Downloads/btc
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app    
 
 Open http://127.0.0.1:8000. No API keys. Python 3.9+.
 
